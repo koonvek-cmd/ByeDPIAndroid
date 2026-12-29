@@ -1,0 +1,1126 @@
+name: Build Zapret TV APK
+
+
+
+on:
+
+  workflow_dispatch:
+
+  push:
+
+    branches: [ main, master ]
+
+
+
+permissions:
+
+  contents: read
+
+
+
+jobs:
+
+  build:
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 25
+
+
+
+    steps:
+
+      - name: Checkout repository with submodules
+
+        uses: actions/checkout@v4
+
+        with:
+
+          submodules: recursive
+
+          fetch-depth: 1
+
+
+
+      - name: Set up JDK 17
+
+        uses: actions/setup-java@v4
+
+        with:
+
+          distribution: temurin
+
+          java-version: '17'
+
+          cache: gradle
+
+
+
+      - name: Set up Android SDK
+
+        uses: android-actions/setup-android@v3
+
+
+
+      - name: Install Android SDK platform, CMake and NDK
+
+        run: |
+
+          yes | sdkmanager --licenses > /dev/null || true
+
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "cmake;3.22.1" "ndk;26.3.11579264"
+
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> "$GITHUB_ENV"
+
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/26.3.11579264" >> "$GITHUB_ENV"
+
+          cat > local.properties << EOF
+
+          sdk.dir=$ANDROID_HOME
+
+          ndk.dir=$ANDROID_HOME/ndk/26.3.11579264
+
+          EOF
+
+
+
+      - name: Inject Zapret TV 3-button Leanback UI
+
+        run: |
+
+          python3 - << 'PYEOF'
+
+          import os, re, sys
+
+
+
+          # 1. Determine actual Kotlin package root in the forked repo
+
+          manifest_path = "app/src/main/AndroidManifest.xml"
+
+          with open(manifest_path, "r", encoding="utf-8") as f:
+
+              manifest = f.read()
+
+
+
+          # Find the existing MainActivity name so we know the exact package path
+
+          pkg_match = re.search(r'package="([^"]+)"', manifest)
+
+          base_pkg = pkg_match.group(1) if pkg_match else "io.github.dovecoteescapee.byedpi"
+
+
+
+          # Verify ByeDpiVpnService & ByeDpiProxyService exist
+
+          vpn_service_rel = "app/src/main/java/io/github/dovecoteescapee/byedpi/services/ByeDpiVpnService.kt"
+
+          proxy_service_rel = "app/src/main/java/io/github/dovecoteescapee/byedpi/services/ByeDpiProxyService.kt"
+
+          if not os.path.exists(vpn_service_rel) or not os.path.exists(proxy_service_rel):
+
+              print("ERROR: Expected ByeDpiVpnService.kt or ByeDpiProxyService.kt not found!", file=sys.stderr)
+
+              sys.exit(1)
+
+
+
+          # 2. Write TvActivity.kt (self-contained, D-pad/remote friendly, dark theme)
+
+          tv_dir = "app/src/main/java/io/github/dovecoteescapee/byedpi/activities"
+
+          os.makedirs(tv_dir, exist_ok=True)
+
+          tv_kt = r'''package io.github.dovecoteescapee.byedpi.activities
+
+
+
+          import android.app.Activity
+
+          import android.content.BroadcastReceiver
+
+          import android.content.Context
+
+          import android.content.Intent
+
+          import android.content.IntentFilter
+
+          import android.content.SharedPreferences
+
+          import android.graphics.Color
+
+          import android.graphics.Typeface
+
+          import android.graphics.drawable.GradientDrawable
+
+          import android.graphics.drawable.StateListDrawable
+
+          import android.net.VpnService
+
+          import android.os.Build
+
+          import android.os.Bundle
+
+          import android.util.TypedValue
+
+          import android.view.Gravity
+
+          import android.view.View
+
+          import android.view.ViewGroup
+
+          import android.widget.Button
+
+          import android.widget.LinearLayout
+
+          import android.widget.TextView
+
+          import androidx.appcompat.app.AppCompatActivity
+
+          import androidx.core.content.ContextCompat
+
+          import io.github.dovecoteescapee.byedpi.services.ByeDpiProxyService
+
+          import io.github.dovecoteescapee.byedpi.services.ByeDpiVpnService
+
+          import java.net.HttpURLConnection
+
+          import java.net.InetSocketAddress
+
+          import java.net.Proxy
+
+          import java.net.URL
+
+          import java.util.concurrent.Executors
+
+          import java.util.concurrent.atomic.AtomicBoolean
+
+
+
+          class TvActivity : AppCompatActivity() {
+
+
+
+              companion object {
+
+                  private const val REQ_VPN_PERMISSION = 1001
+
+                  private const val ACTION_START = "start"
+
+                  private const val ACTION_STOP = "stop"
+
+                  private const val BCAST_STARTED = "io.github.dovecoteescapee.byedpi.STARTED"
+
+                  private const val BCAST_STOPPED = "io.github.dovecoteescapee.byedpi.STOPPED"
+
+                  private const val BCAST_FAILED = "io.github.dovecoteescapee.byedpi.FAILED"
+
+                  private const val PREF_MODE = "byedpi_mode"
+
+                  private const val PREF_ENABLE_CMD = "byedpi_enable_cmd_settings"
+
+                  private const val PREF_CMD_ARGS = "byedpi_cmd_args"
+
+                  private const val PREF_PROXY_IP = "byedpi_proxy_ip"
+
+                  private const val PREF_PROXY_PORT = "byedpi_proxy_port"
+
+                  private const val PROXY_HOST = "127.0.0.1"
+
+                  private const val PROXY_PORT = 1080
+
+                  private const val TEST_URL = "https://www.youtube.com/generate_204"
+
+              }
+
+
+
+              private val strategies = listOf(
+
+                  "-d1 -s1+s -s3+s -s6+s -s9+s -s12+s -s15+s -s20+s -s30+s -a1",
+
+                  "-d1 -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -r1+s -S -a1",
+
+                  "--split 1 --disorder 3 --mod-http=h,d --auto=torst --tlsrec 1+s",
+
+                  "--disorder 3 --fake -1 --ttl 8 --auto=torst",
+
+                  "--split 2 --disorder 3 --oob 1 --ttl 5 --auto=torst",
+
+                  "-s1 -o1 -Ar -o1 -At -f-1 -r1+s -As",
+
+                  "--split 3 --oob 5 --tlsrec 2+s --disorder 2 --mod-http=hcsmix --fake -1 --ttl 8",
+
+                  "-d1 -s1+s -q1 -Y -Ar -s5 -o1+s -At -f-1 -r1+s -As"
+
+              )
+
+
+
+              private val executor = Executors.newSingleThreadExecutor()
+
+              private val isProbing = AtomicBoolean(false)
+
+              private val cancelProbe = AtomicBoolean(false)
+
+
+
+              private lateinit var statusText: TextView
+
+              private lateinit var strategyText: TextView
+
+              private lateinit var btnProbe: Button
+
+              private lateinit var btnStart: Button
+
+              private lateinit var btnStop: Button
+
+              private lateinit var prefs: SharedPreferences
+
+
+
+              private val statusReceiver = object : BroadcastReceiver() {
+
+                  override fun onReceive(context: Context?, intent: Intent?) {
+
+                      if (isProbing.get()) return
+
+                      when (intent?.action) {
+
+                          BCAST_STARTED -> updateStatus("Работает (VPN включён)", "#3FB950")
+
+                          BCAST_STOPPED -> updateStatus("Выключено", "#8B949E")
+
+                          BCAST_FAILED -> updateStatus("Ошибка запуска — попробуйте «Подобрать обход»", "#F85149")
+
+                      }
+
+                  }
+
+              }
+
+
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+
+                  super.onCreate(savedInstanceState)
+
+                  prefs = getSharedPreferences("${packageName}_preferences", Context.MODE_PRIVATE)
+
+                  buildUi()
+
+
+
+                  val saved = prefs.getString(PREF_CMD_ARGS, "").orEmpty()
+
+                  if (saved.isNotBlank()) {
+
+                      strategyText.text = "Активная стратегия:\n$saved"
+
+                  } else {
+
+                      strategyText.text = "Стратегия не выбрана — нажмите «Подобрать обход»"
+
+                  }
+
+              }
+
+
+
+              override fun onStart() {
+
+                  super.onStart()
+
+                  val filter = IntentFilter().apply {
+
+                      addAction(BCAST_STARTED)
+
+                      addAction(BCAST_STOPPED)
+
+                      addAction(BCAST_FAILED)
+
+                  }
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+
+                      registerReceiver(statusReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+
+                  } else {
+
+                      registerReceiver(statusReceiver, filter)
+
+                  }
+
+              }
+
+
+
+              override fun onStop() {
+
+                  super.onStop()
+
+                  try {
+
+                      unregisterReceiver(statusReceiver)
+
+                  } catch (_: Exception) {
+
+                  }
+
+              }
+
+
+
+              override fun onDestroy() {
+
+                  cancelProbe.set(true)
+
+                  executor.shutdownNow()
+
+                  super.onDestroy()
+
+              }
+
+
+
+              private fun dp(value: Int): Int =
+
+                  TypedValue.applyDimension(
+
+                      TypedValue.COMPLEX_UNIT_DIP,
+
+                      value.toFloat(),
+
+                      resources.displayMetrics
+
+                  ).toInt()
+
+
+
+              private fun buildUi() {
+
+                  val root = LinearLayout(this).apply {
+
+                      orientation = LinearLayout.VERTICAL
+
+                      gravity = Gravity.CENTER
+
+                      setBackgroundColor(Color.parseColor("#0D1117"))
+
+                      setPadding(dp(48), dp(36), dp(48), dp(36))
+
+                  }
+
+
+
+                  val title = TextView(this).apply {
+
+                      text = "Zapret TV"
+
+                      setTextColor(Color.parseColor("#F0F6FC"))
+
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 40f)
+
+                      typeface = Typeface.DEFAULT_BOLD
+
+                      gravity = Gravity.CENTER
+
+                  }
+
+                  root.addView(title)
+
+
+
+                  val subtitle = TextView(this).apply {
+
+                      text = "Обход замедления YouTube (без root)"
+
+                      setTextColor(Color.parseColor("#8B949E"))
+
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+
+                      gravity = Gravity.CENTER
+
+                      setPadding(0, dp(6), 0, dp(24))
+
+                  }
+
+                  root.addView(subtitle)
+
+
+
+                  val card = LinearLayout(this).apply {
+
+                      orientation = LinearLayout.VERTICAL
+
+                      gravity = Gravity.CENTER
+
+                      background = GradientDrawable().apply {
+
+                          setColor(Color.parseColor("#161B22"))
+
+                          cornerRadius = dp(16).toFloat()
+
+                          setStroke(dp(1), Color.parseColor("#30363D"))
+
+                      }
+
+                      setPadding(dp(28), dp(20), dp(28), dp(20))
+
+                      layoutParams = LinearLayout.LayoutParams(
+
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+
+                      ).apply {
+
+                          bottomMargin = dp(32)
+
+                      }
+
+                  }
+
+
+
+                  statusText = TextView(this).apply {
+
+                      text = "Выключено"
+
+                      setTextColor(Color.parseColor("#8B949E"))
+
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+
+                      typeface = Typeface.DEFAULT_BOLD
+
+                      gravity = Gravity.CENTER
+
+                  }
+
+                  card.addView(statusText)
+
+
+
+                  strategyText = TextView(this).apply {
+
+                      setTextColor(Color.parseColor("#C9D1D9"))
+
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+
+                      gravity = Gravity.CENTER
+
+                      setPadding(0, dp(10), 0, 0)
+
+                  }
+
+                  card.addView(strategyText)
+
+                  root.addView(card)
+
+
+
+                  val buttonsRow = LinearLayout(this).apply {
+
+                      orientation = LinearLayout.HORIZONTAL
+
+                      gravity = Gravity.CENTER
+
+                      layoutParams = LinearLayout.LayoutParams(
+
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+
+                      )
+
+                  }
+
+
+
+                  btnProbe = createTvButton("Подобрать обход", "#1F6FEB", "#388BFD") {
+
+                      startAutoProbe()
+
+                  }
+
+                  btnStart = createTvButton("Включить", "#238636", "#2EA043") {
+
+                      ensureStrategyAndStartVpn()
+
+                  }
+
+                  btnStop = createTvButton("Выключить", "#DA3633", "#F85149") {
+
+                      stopAllServices()
+
+                  }
+
+
+
+                  buttonsRow.addView(btnProbe)
+
+                  buttonsRow.addView(btnStart)
+
+                  buttonsRow.addView(btnStop)
+
+                  root.addView(buttonsRow)
+
+
+
+                  setContentView(root)
+
+                  btnProbe.requestFocus()
+
+              }
+
+
+
+              private fun createTvButton(
+
+                  label: String,
+
+                  normalHex: String,
+
+                  focusedHex: String,
+
+                  onClick: () -> Unit
+
+              ): Button {
+
+                  val normal = GradientDrawable().apply {
+
+                      setColor(Color.parseColor(normalHex))
+
+                      cornerRadius = dp(14).toFloat()
+
+                  }
+
+                  val focused = GradientDrawable().apply {
+
+                      setColor(Color.parseColor(focusedHex))
+
+                      cornerRadius = dp(14).toFloat()
+
+                      setStroke(dp(4), Color.parseColor("#FFFFFF"))
+
+                  }
+
+                  val states = StateListDrawable().apply {
+
+                      addState(intArrayOf(android.R.attr.state_focused), focused)
+
+                      addState(intArrayOf(android.R.attr.state_pressed), focused)
+
+                      addState(intArrayOf(), normal)
+
+                  }
+
+
+
+                  return Button(this).apply {
+
+                      text = label
+
+                      isAllCaps = false
+
+                      setTextColor(Color.WHITE)
+
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+
+                      typeface = Typeface.DEFAULT_BOLD
+
+                      background = states
+
+                      isFocusable = true
+
+                      isFocusableInTouchMode = true
+
+                      layoutParams = LinearLayout.LayoutParams(
+
+                          0,
+
+                          dp(96),
+
+                          1f
+
+                      ).apply {
+
+                          leftMargin = dp(12)
+
+                          rightMargin = dp(12)
+
+                      }
+
+                      setOnFocusChangeListener { v, hasFocus ->
+
+                          val scale = if (hasFocus) 1.06f else 1.0f
+
+                          v.animate().scaleX(scale).scaleY(scale).setDuration(120).start()
+
+                      }
+
+                      setOnClickListener { onClick() }
+
+                  }
+
+              }
+
+
+
+              private fun updateStatus(text: String, hexColor: String) {
+
+                  runOnUiThread {
+
+                      statusText.text = text
+
+                      statusText.setTextColor(Color.parseColor(hexColor))
+
+                  }
+
+              }
+
+
+
+              private fun setButtonsEnabled(enabled: Boolean) {
+
+                  runOnUiThread {
+
+                      btnProbe.isEnabled = enabled
+
+                      btnStart.isEnabled = enabled
+
+                      btnProbe.alpha = if (enabled) 1.0f else 0.5f
+
+                      btnStart.alpha = if (enabled) 1.0f else 0.5f
+
+                  }
+
+              }
+
+
+
+              private fun saveStrategy(args: String, mode: String) {
+
+                  prefs.edit()
+
+                      .putBoolean(PREF_ENABLE_CMD, true)
+
+                      .putString(PREF_MODE, mode)
+
+                      .putString(PREF_CMD_ARGS, args)
+
+                      .putString(PREF_PROXY_IP, PROXY_HOST)
+
+                      .putString(PREF_PROXY_PORT, PROXY_PORT.toString())
+
+                      .apply()
+
+              }
+
+
+
+              private fun startServiceAction(serviceClass: Class<*>, action: String) {
+
+                  val intent = Intent(this, serviceClass).apply {
+
+                      this.action = action
+
+                  }
+
+                  if (action == ACTION_START) {
+
+                      ContextCompat.startForegroundService(this, intent)
+
+                  } else {
+
+                      startService(intent)
+
+                  }
+
+              }
+
+
+
+              private fun stopAllServices() {
+
+                  cancelProbe.set(true)
+
+                  isProbing.set(false)
+
+                  setButtonsEnabled(true)
+
+                  startServiceAction(ByeDpiVpnService::class.java, ACTION_STOP)
+
+                  startServiceAction(ByeDpiProxyService::class.java, ACTION_STOP)
+
+                  updateStatus("Выключено", "#8B949E")
+
+              }
+
+
+
+              private fun ensureStrategyAndStartVpn() {
+
+                  val current = prefs.getString(PREF_CMD_ARGS, "").orEmpty()
+
+                  val chosen = if (current.isNotBlank()) current else strategies.first()
+
+                  saveStrategy(chosen, "vpn")
+
+                  runOnUiThread {
+
+                      strategyText.text = "Активная стратегия:\n$chosen"
+
+                  }
+
+                  requestVpnAndStart()
+
+              }
+
+
+
+              private fun requestVpnAndStart() {
+
+                  val prepareIntent = VpnService.prepare(this)
+
+                  if (prepareIntent != null) {
+
+                      startActivityForResult(prepareIntent, REQ_VPN_PERMISSION)
+
+                  } else {
+
+                      updateStatus("Запуск VPN...", "#D29922")
+
+                      startServiceAction(ByeDpiVpnService::class.java, ACTION_START)
+
+                  }
+
+              }
+
+
+
+              @Suppress("DEPRECATION")
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+
+                  super.onActivityResult(requestCode, resultCode, data)
+
+                  if (requestCode == REQ_VPN_PERMISSION) {
+
+                      if (resultCode == Activity.RESULT_OK) {
+
+                          updateStatus("Запуск VPN...", "#D29922")
+
+                          startServiceAction(ByeDpiVpnService::class.java, ACTION_START)
+
+                      } else {
+
+                          updateStatus("Разрешение VPN отклонено", "#F85149")
+
+                      }
+
+                  }
+
+              }
+
+
+
+              private fun testYouTubeThroughLocalProxy(): Boolean {
+
+                  var conn: HttpURLConnection? = null
+
+                  return try {
+
+                      val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(PROXY_HOST, PROXY_PORT))
+
+                      conn = (URL(TEST_URL).openConnection(proxy) as HttpURLConnection).apply {
+
+                          connectTimeout = 4000
+
+                          readTimeout = 4000
+
+                          instanceFollowRedirects = false
+
+                          requestMethod = "GET"
+
+                          setRequestProperty("User-Agent", "Mozilla/5.0")
+
+                      }
+
+                      val code = conn.responseCode
+
+                      code == 204 || code == 200
+
+                  } catch (_: Exception) {
+
+                      false
+
+                  } finally {
+
+                      conn?.disconnect()
+
+                  }
+
+              }
+
+
+
+              private fun startAutoProbe() {
+
+                  if (!isProbing.compareAndSet(false, true)) return
+
+                  cancelProbe.set(false)
+
+                  setButtonsEnabled(false)
+
+                  updateStatus("Остановка текущих служб...", "#D29922")
+
+
+
+                  executor.execute {
+
+                      try {
+
+                          startServiceAction(ByeDpiVpnService::class.java, ACTION_STOP)
+
+                          startServiceAction(ByeDpiProxyService::class.java, ACTION_STOP)
+
+                          Thread.sleep(600)
+
+
+
+                          var matchedStrategy: String? = null
+
+                          for ((idx, strategy) in strategies.withIndex()) {
+
+                              if (cancelProbe.get()) break
+
+
+
+                              updateStatus("Подбор ${idx + 1}/${strategies.size}...", "#58A6FF")
+
+                              runOnUiThread {
+
+                                  strategyText.text = "Проверка:\n$strategy"
+
+                              }
+
+
+
+                              saveStrategy(strategy, "proxy")
+
+                              startServiceAction(ByeDpiProxyService::class.java, ACTION_START)
+
+                              Thread.sleep(800)
+
+
+
+                              val ok = testYouTubeThroughLocalProxy()
+
+
+
+                              startServiceAction(ByeDpiProxyService::class.java, ACTION_STOP)
+
+                              Thread.sleep(450)
+
+
+
+                              if (ok) {
+
+                                  matchedStrategy = strategy
+
+                                  break
+
+                              }
+
+                          }
+
+
+
+                          if (cancelProbe.get()) {
+
+                              updateStatus("Подбор отменён", "#8B949E")
+
+                          } else if (matchedStrategy != null) {
+
+                              saveStrategy(matchedStrategy, "vpn")
+
+                              runOnUiThread {
+
+                                  strategyText.text = "Найдена рабочая стратегия:\n$matchedStrategy"
+
+                                  requestVpnAndStart()
+
+                              }
+
+                          } else {
+
+                              updateStatus("Рабочий обход не найден — нажмите «Включить» или повторите", "#F85149")
+
+                          }
+
+                      } catch (_: InterruptedException) {
+
+                          updateStatus("Подбор прерван", "#8B949E")
+
+                      } finally {
+
+                          isProbing.set(false)
+
+                          setButtonsEnabled(true)
+
+                      }
+
+                  }
+
+              }
+
+          }
+
+          '''
+
+
+
+          # Strip the 10-space indentation from the embedded Kotlin string
+
+          lines = tv_kt.lstrip("\n").splitlines()
+
+          dedented = "\n".join(line[10:] if line.startswith(" " * 10) else line for line in lines) + "\n"
+
+          tv_file = os.path.join(tv_dir, "TvActivity.kt")
+
+          with open(tv_file, "w", encoding="utf-8") as f:
+
+              f.write(dedented)
+
+          print(f"Wrote {tv_file} ({len(dedented)} bytes)")
+
+
+
+          # 3. Patch AndroidManifest.xml so Android TV launches TvActivity directly
+
+          # Remove LEANBACK_LAUNCHER from existing activities so there is only one TV icon
+
+          manifest = re.sub(
+
+              r'\s*<category\s+android:name="android\.intent\.category\.LEANBACK_LAUNCHER"\s*/>\s*',
+
+              '\n',
+
+              manifest
+
+          )
+
+
+
+          # Ensure touchscreen & leanback are explicitly marked required="false"
+
+          if 'android.hardware.touchscreen' not in manifest:
+
+              manifest = manifest.replace(
+
+                  '<application',
+
+                  '    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />\n    <application',
+
+                  1
+
+              )
+
+          if 'android.software.leanback' not in manifest:
+
+              manifest = manifest.replace(
+
+                  '<application',
+
+                  '    <uses-feature android:name="android.software.leanback" android:required="false" />\n    <application',
+
+                  1
+
+              )
+
+
+
+          # Add TvActivity entry before closing </application>
+
+          if 'activities.TvActivity' not in manifest:
+
+              tv_activity_xml = '''
+
+                  <activity
+
+                      android:name=".activities.TvActivity"
+
+                      android:label="Zapret TV"
+
+                      android:exported="true"
+
+                      android:screenOrientation="landscape"
+
+                      android:theme="@style/Theme.AppCompat.NoActionBar">
+
+                      <intent-filter>
+
+                          <action android:name="android.intent.action.MAIN" />
+
+                          <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+
+                      </intent-filter>
+
+                  </activity>
+
+              </application>'''
+
+              if '</application>' not in manifest:
+
+                  print("ERROR: </application> not found in AndroidManifest.xml", file=sys.stderr)
+
+                  sys.exit(1)
+
+              manifest = manifest.replace('</application>', tv_activity_xml, 1)
+
+
+
+          with open(manifest_path, "w", encoding="utf-8") as f:
+
+              f.write(manifest)
+
+          print("Patched AndroidManifest.xml for Android TV Leanback launcher")
+
+          PYEOF
+
+
+
+      - name: Build Debug APK
+
+        run: |
+
+          chmod +x gradlew
+
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+
+
+      - name: Verify APK output
+
+        run: |
+
+          ls -lh app/build/outputs/apk/debug/
+
+
+
+      - name: Upload Zapret TV APK
+
+        uses: actions/upload-artifact@v4
+
+        with:
+
+          name: ZapretTV-APK
+
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+          if-no-files-found: error
+
+          retention-days: 30
+
