@@ -62,7 +62,7 @@ jobs:
                   with open(strings_path, "r", encoding="utf-8") as f:
                       sxml = f.read()
                   new_sxml, count = re.subn(
-                      r'(<string\s+name="app_name"[^>]*>).*?(&lt;/string&gt;)',
+                      r'(<string\s+name="app_name"[^>]*>).*?(</string>)',
                       rf'\1{APP_NAME}\2',
                       sxml,
                       flags=re.DOTALL
@@ -567,32 +567,32 @@ jobs:
           if 'android.hardware.touchscreen' not in manifest:
               manifest = manifest.replace(
                   '<application',
-                  '    &lt;uses-feature android:name=&quot;android.hardware.touchscreen&quot; android:required=&quot;false&quot; /&gt;\n    <application',
+                  '    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />\n    <application',
                   1
               )
           if 'android.software.leanback' not in manifest:
               manifest = manifest.replace(
                   '<application',
-                  '    &lt;uses-feature android:name=&quot;android.software.leanback&quot; android:required=&quot;false&quot; /&gt;\n    <application',
+                  '    <uses-feature android:name="android.software.leanback" android:required="false" />\n    <application',
                   1
               )
           if 'activities.TvActivity' not in manifest:
-              tv_activity_xml = f'''    &lt;activity
-                  android:name=&quot;.activities.TvActivity&quot;
-                  android:label=&quot;{APP_NAME}&quot;
-                  android:exported=&quot;true&quot;
-                  android:screenOrientation=&quot;landscape&quot;
-                  android:theme=&quot;@style/Theme.AppCompat.NoActionBar&quot;&gt;
-                  &lt;intent-filter&gt;
-                      &lt;action android:name=&quot;android.intent.action.MAIN&quot; /&gt;
-                      &lt;category android:name=&quot;android.intent.category.LEANBACK_LAUNCHER&quot; /&gt;
-                  &lt;/intent-filter&gt;
-              &lt;/activity&gt;
-          &lt;/application&gt;'''
-              if '&lt;/application&gt;' not in manifest:
-                  print("ERROR: &lt;/application&gt; not found in AndroidManifest.xml", file=sys.stderr)
+              tv_activity_xml = f'''    <activity
+                  android:name=".activities.TvActivity"
+                  android:label="{APP_NAME}"
+                  android:exported="true"
+                  android:screenOrientation="landscape"
+                  android:theme="@style/Theme.AppCompat.NoActionBar">
+                  <intent-filter>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                  </intent-filter>
+              </activity>
+          </application>'''
+              if '</application>' not in manifest:
+                  print("ERROR: </application> not found in AndroidManifest.xml", file=sys.stderr)
                   sys.exit(1)
-              manifest = manifest.replace('&lt;/application&gt;', tv_activity_xml, 1)
+              manifest = manifest.replace('</application>', tv_activity_xml, 1)
           with open(manifest_path, "w", encoding="utf-8") as f:
               f.write(manifest)
           print(f"Patched AndroidManifest.xml for Android TV Leanback launcher as '{APP_NAME}'")
